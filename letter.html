@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>For You</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; touch-action: none; }
+  #msg {
+    position: fixed; left: 0; right: 0; bottom: 7vh; text-align: center; pointer-events: none;
+    font-family: Menlo, "Courier New", monospace; color: #f7d9c4;
+    font-size: clamp(16px, 3.2vw, 26px); letter-spacing: .04em; min-height: 1.4em;
+    text-shadow: 0 0 12px rgba(255, 80, 90, .55);
+  }
+  #hint {
+    position: fixed; left: 0; right: 0; bottom: 3vh; text-align: center; pointer-events: none;
+    font: 12px Menlo, monospace; color: #555; opacity: 0; transition: opacity 1s;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="msg"></div>
+<div id="hint">tap to replay</div>
+
+<script>
+{
+// ===== SETTINGS — change these to customise =====
+const MESSAGE   = "For you ❤";          // typed under the rose at the end
+const PAPER     = [236, 178, 128];       // envelope colour
+const SEAL      = [235, 90, 200];        // heart seal glow colour
+const ROSE      = [225, 40, 55];         // rose colour
+const LEAF      = [70, 175, 90];         // stem + leaf colour
+const RAYS      = [70, 120, 255];        // light rays colour
+// timeline (seconds)
+const T_APPEAR = 1.6, T_BURN = 4.2, T_BURN_LEN = 5.5, T_MSG = 11;
+// =================================================
+
+const canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
+const msgEl = document.getElementById("msg"), hintEl = document.getElementById("hint");
+const DPR = Math.min(devicePixelRatio || 1, 2);
+let W, H, cw, chh, cols, rows, S, CX, CY, font;
+let t0 = performance.now(), sparks = [], smoke = [], typed = false;
+
+// ---------- tiny noise helpers ----------
+function hash(x, y) {
+  let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function noise(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+
+// colour strings are cached so phones don't build thousands per frame
+const colCache = new Map();
+function col(r, g, b, a) {
+  r = r | 0; g = g | 0; b = b | 0; a = Math.round(clamp(a, 0, 1) * 20);
+  const k = ((r >> 2) << 18) | ((g >> 2) << 12) | ((b >> 2) << 6) | a;
+  let s = colCache.get(k);
+  if (!s) { s = `rgba(${r & ~3},${g & ~3},${b & ~3},${a / 20})`; colCache.set(k, s); }
+  return s;
+}
+
+function resize() {
+  W = innerWidth; H = innerHeight;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  canvas.style.width = W + "px"; canvas.style.height = H + "px";
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  cw = clamp(Math.min(W, H) / 95, 6, 11);   // character width
+  chh = cw * 1.8;                           // character height
+  cols = Math.ceil(W / cw); rows = Math.ceil(H / chh);
+  S = Math.min(W / 2 / 0.95, H / 2 / 1.15); // world scale
+  CX = W / 2; CY = H * 0.44;
+  font = `bold ${(chh * 0.9).toFixed(1)}px Menlo, "Courier New", monospace`;
+}
+
+// ---------- the envelope ----------
+const EA = 0.86, EB = 0.56; // half width / half height
+function heart(u, v, s) { // classic heart curve, < 0 inside
+  const x = u / s, y = -v / s + 0.25;
+  const q = x * x + y * y - 1;
+  return q * q * q - x * x * y * y * y;
+}
+function paperCell(u, v, c, r, t) {
+  if (Math.abs(u) > EA || Math.abs(v) > EB) return null;
+  const e = cw / S, eh = chh / S;
+  // border
+  if (EA - Math.abs(u) < e || EB - Math.abs(v) < eh) return [(c + r) % 2 ? "/" : "\\", PAPER, 0.95];
+  // flap lines: from top corners down to the middle
+  const fy = -EB + (EA - Math.abs(u)) * (EB + 0.06) / EA;
+  if (Math.abs(v - fy) < eh * 0.6) return [u < 0 ? "\\" : "/", PAPER, 1];
+  // lower fold lines
+  const by = EB - (EA - Math.abs(u)) * 0.55;
+  if (Math.abs(v - by) < eh * 0.5 && Math.abs(u) > 0.18) return [u < 0 ? "/" : "\\", PAPER, 0.7];
+  // seal
+  const hv = heart(u, v - 0.06, 0.15);
+  const pulse = t > T_APPEAR ? 0.5 + 0.5 * Math.sin((t - T_APPEAR) * 4) : 0;
+  if (hv < 0) {
+    const g = smooth(T_APPEAR - 0.4, T_APPEAR + 0.8, t);
+    const mix = 0.55 + 0.45 * pulse;
+    return ["@", [PAPER[0] + (SEAL[0] - PAPER[0]) * g * mix, PAPER[1] + (SEAL[1] - PAPER[1]) * g * mix, PAPER[2] + (SEAL[2] - PAPER[2]) * g * mix], 0.8 + 0.2 * g];
+  }
+  // paper texture
+  const n = noise(c * 0.35, r * 0.5);
+  const ch = n < 0.25 ? "%" : n < 0.5 ? "&" : n < 0.75 ? "#" : "x";
+  let glow = 0;
+  if (t > T_APPEAR && hv < 0.5) glow = (0.5 - hv) * 0.6 * pulse * smooth(T_APPEAR, T_APPEAR + 1, t);
+  const k = 0.55 + n * 0.35;
+  return [ch, [PAPER[0] * k + SEAL[0] * glow, PAPER[1] * k + SEAL[1] * glow * 0.6, PAPER[2] * k + SEAL[2] * glow], 0.85];
+}
+
+// ---------- the rose ----------
+const RC = -0.2; // bloom centre (v)
+function roseCell(u, v, c, r, t) {
+  const e = cw / S;
+  // bloom
+  const dx = u, dy = v - RC;
+  const th = Math.atan2(dy, dx), rr = Math.hypot(dx / 0.42, dy / 0.33);
+  const edge = 1 + 0.07 * Math.sin(th * 5 + 1) + (dy < 0 ? 0.06 * Math.sin(th * 9) : 0);
+  if (rr < edge) {
+    const k = rr / edge;
+    const sp = Math.sin(th * 2 + k * 15);
+    if (Math.abs(sp) < 0.22 && k > 0.12) return [dx < 0 ? "(" : ")", [ROSE[0] * 0.45, ROSE[1] * 0.3, ROSE[2] * 0.4], 0.9];
+    const b = clamp(0.95 - 0.45 * k + 0.18 * sp - 0.15 * (dy / 0.33), 0.2, 1);
+    const ch = b > 0.8 ? "@" : b > 0.65 ? "%" : b > 0.5 ? "&" : b > 0.35 ? "#" : "*";
+    return [ch, [ROSE[0] * (0.55 + 0.6 * b), ROSE[1] + 70 * b * b, ROSE[2] + 30 * b], 1];
+  }
+  // sepals
+  if (dy > 0.24 && dy < 0.4 && Math.abs(dx) < 0.22 - (dy - 0.24) * 1.2 && hash(c, r) > 0.25) return ["^", LEAF, 0.9];
+  // stem
+  const sx = 0.035 * Math.sin(v * 5);
+  if (v > RC + 0.3 && v < 0.92 && Math.abs(u - sx) < e * 0.75) {
+    if (hash(c, r) > 0.93) return [u < sx ? "<" : ">", LEAF, 0.9];
+    return ["|", [LEAF[0] * 0.8, LEAF[1] * 0.85, LEAF[2] * 0.8], 1];
+  }
+  // leaves
+  const L = [[-0.2, 0.42, -0.55], [0.19, 0.62, 0.5]];
+  for (const [lx, ly, a] of L) {
+    const px = u - lx, py = v - ly, ca = Math.cos(a), sa = Math.sin(a);
+    const x = px * ca + py * sa, y = -px * sa + py * ca;
+    const q = (x / 0.18) ** 2 + (y / 0.065) ** 2;
+    if (q < 1) {
+      if (Math.abs(y) < 0.012) return ["-", [LEAF[0] * 0.5, LEAF[1] * 0.6, LEAF[2] * 0.5], 1];
+      const n = noise(c * 0.6, r * 0.6);
+      return [n > 0.5 ? "#" : "&", [LEAF[0] * (0.7 + 0.4 * n), LEAF[1] * (0.7 + 0.4 * n), LEAF[2] * (0.7 + 0.4 * n)], 0.95];
+    }
+  }
+  // light rays behind the rose
+  if (t > T_BURN + T_BURN_LEN - 1) {
+    const g = smooth(T_BURN + T_BURN_LEN - 1, T_BURN + T_BURN_LEN + 1.5, t);
+    const ang = Math.atan2(dy, Math.abs(dx));
+    for (const a0 of [-0.32, -0.12, 0.08, 0.3]) {
+      const d = Math.abs(Math.sin(ang - a0)) * Math.hypot(dx, dy);
+      if (d < (chh / S) * 0.35 && Math.abs(dx) > 0.38) {
+        const along = Math.hypot(dx, dy);
+        const f = 0.35 + 0.65 * ((along * 6 - t * 1.6) % 1 + 1) % 1;
+        return [f > 0.75 ? "=" : "-", RAYS, g * f * (1.1 - along * 0.6)];
+      }
+    }
+    // faint stars
+    if (hash(c * 7, r * 3) > 0.996) return [".", [200, 210, 255], g * (0.4 + 0.6 * Math.abs(Math.sin(t * 2 + c)))];
+  }
+  return null;
+}
+
+// ---------- fire ----------
+function frontAt(u, t) { // the burn line: moves from bottom (1.05) to top (-0.85)
+  const p = (t - T_BURN) / T_BURN_LEN;
+  return 1.05 - p * 1.95 + (noise(u * 5 + 3, t * 0.8) - 0.5) * 0.22;
+}
+const FIRE = ["(", ")", "*", "^", "'", ";", "%", "&"];
+function fireColor(i) { // i: 1 = hottest
+  if (i > 0.8) return [255, 245, 200];
+  if (i > 0.55) return [255, 200, 80];
+  if (i > 0.3) return [255, 120, 30];
+  return [200, 50, 20];
+}
+
+function frame(now) {
+  const t = (now - t0) / 1000;
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, W, H);
+  ctx.font = font;
+  ctx.textBaseline = "top";
+  const burning = t > T_BURN;
+  for (let r = 0; r < rows; r++) {
+    const v = (r * chh + chh / 2 - CY) / S;
+    for (let c = 0; c < cols; c++) {
+      const u = (c * cw + cw / 2 - CX) / S;
+      let cell = null;
+      const fr = burning ? frontAt(u, t) : 9;
+      const inPaper = Math.abs(u) <= EA && Math.abs(v) <= EB;
+      if (v < fr) {
+        // not burned yet: paper (fading in at the start)
+        if (inPaper && hash(c, r) < t / T_APPEAR) cell = paperCell(u, v, c, r, t);
+        // flames licking up from the burn line
+        if (burning && inPaper) {
+          const h = fr - v, fl = 0.16 * (0.6 + noise(u * 9, t * 3 - v * 4));
+          if (h < fl) {
+            const i = 1 - h / fl;
+            if (noise(c * 0.8 + t * 6, r * 0.9 - t * 9) > 0.35 - i * 0.3) {
+              const fc = fireColor(i * (0.7 + 0.3 * noise(c, t * 8)));
+              cell = [FIRE[(hash(c, r + ((t * 12) | 0)) * FIRE.length) | 0], fc, 0.9];
+            }
+          }
+        }
+      } else {
+        // burned: the rose shows through, glowing embers near the edge
+        const since = v - fr;
+        if (since < 0.12 && inPaper && hash(c + ((t * 9) | 0), r) > 0.55)
+          cell = [hash(c, r) > 0.5 ? "." : ",", [230, 70 + 80 * (1 - since / 0.12), 20], 1 - since / 0.12];
+        else {
+          const rc = roseCell(u, v, c, r, t);
+          if (rc) { rc[2] *= smooth(0.04, 0.35, since) * (inPaper ? 1 : smooth(T_BURN + T_BURN_LEN - 1.2, T_BURN + T_BURN_LEN + 0.6, t)); cell = rc; }
+        }
+      }
+      if (cell && cell[2] > 0.03) {
+        ctx.fillStyle = col(cell[1][0], cell[1][1], cell[1][2], cell[2]);
+        ctx.fillText(cell[0], c * cw, r * chh);
+      }
+    }
+  }
+
+  // sparks + smoke rising from the burn line
+  if (burning && t < T_BURN + T_BURN_LEN * 0.92) {
+    for (let i = 0; i < 4; i++) {
+      const u = (Math.random() * 2 - 1) * EA, fr = frontAt(u, t);
+      if (Math.abs(fr) > EB) continue;
+      sparks.push({ x: CX + u * S, y: CY + fr * S, vx: (Math.random() - .5) * 40, vy: -60 - Math.random() * 140, life: 1 });
+      if (Math.random() < 0.4) smoke.push({ x: CX + u * S, y: CY + fr * S - 10, vx: (Math.random() - .5) * 15, vy: -25 - Math.random() * 25, life: 1 });
+    }
+  }
+  const dt = 1 / 60;
+  for (const s of smoke) {
+    s.x += s.vx * dt + Math.sin((s.y + t * 40) * 0.03) * 0.4; s.y += s.vy * dt; s.life -= dt * 0.45;
+    ctx.fillStyle = col(150, 150, 150, s.life * 0.35);
+    ctx.fillText(s.life > 0.5 ? "~" : ".", s.x, s.y);
+  }
+  for (const s of sparks) {
+    s.x += s.vx * dt; s.y += s.vy * dt; s.vy += 30 * dt; s.life -= dt * 0.9;
+    const fc = fireColor(s.life);
+    ctx.fillStyle = col(fc[0], fc[1], fc[2], s.life);
+    ctx.fillText(s.life > 0.6 ? "*" : s.life > 0.3 ? "'" : ".", s.x, s.y);
+  }
+  sparks = sparks.filter(s => s.life > 0);
+  smoke = smoke.filter(s => s.life > 0);
+
+  // the message
+  if (t > T_MSG && !typed) {
+    typed = true;
+    let i = 0;
+    const chars = [...MESSAGE];
+    const id = setInterval(() => {
+      msgEl.textContent = chars.slice(0, ++i).join("");
+      if (i >= chars.length) { clearInterval(id); hintEl.style.opacity = 1; }
+    }, 110);
+  }
+  requestAnimationFrame(frame);
+}
+
+function replay() {
+  t0 = performance.now(); sparks = []; smoke = []; typed = false;
+  msgEl.textContent = ""; hintEl.style.opacity = 0;
+}
+addEventListener("resize", resize);
+canvas.addEventListener("click", () => { if ((performance.now() - t0) / 1000 > T_MSG) replay(); });
+window.__seek = s => { t0 = performance.now() - s * 1000; }; // used for testing
+resize();
+requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
