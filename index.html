@@ -6,7 +6,7 @@
 <title>ASCII Portrait</title>
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
-  canvas { display: block; }
+  canvas { display: block; touch-action: none; }
   #caption {
     position: fixed; top: 6vh; width: 100%; text-align: center; pointer-events: none;
     font-family: "Menlo", "Courier New", monospace; color: #f5f0e6;
@@ -44,31 +44,39 @@ const PHOTO = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAoHBwgHBg
 const canvas = document.getElementById("c");
 const ctx = canvas.getContext("2d");
 let particles = [], cell = 8, mouse = { x: -9999, y: -9999 }, img = new Image();
+// phones: fewer characters + sharp-but-light rendering
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+const IS_PHONE = Math.min(innerWidth, innerHeight) < 700 || matchMedia("(pointer: coarse)").matches;
+let cols = COLS, lastW = 0, font = "";
 
 function resize() {
-  canvas.width = innerWidth * devicePixelRatio;
-  canvas.height = innerHeight * devicePixelRatio;
+  canvas.width = innerWidth * DPR;
+  canvas.height = innerHeight * DPR;
   canvas.style.width = innerWidth + "px";
   canvas.style.height = innerHeight + "px";
-  ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
-  if (img.complete && img.naturalWidth) build();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  wake();
+  // phones fire resize when the address bar hides: only rebuild if the width really changed
+  if (img.complete && img.naturalWidth && innerWidth !== lastW) { lastW = innerWidth; build(); }
+  else if (particles.length) { ctx.font = font; ctx.textBaseline = "top"; }
 }
 
 function build() {
+  cols = IS_PHONE ? Math.min(COLS, Math.floor(innerWidth * 0.96 / 3.4)) : COLS;
   // 1. shrink the photo to a small grid (one pixel = one character)
-  const rows = Math.round(COLS * (img.height / img.width) * 0.55);
+  const rows = Math.round(cols * (img.height / img.width) * 0.55);
   const off = document.createElement("canvas");
-  off.width = COLS; off.height = rows;
+  off.width = cols; off.height = rows;
   const o = off.getContext("2d");
-  o.drawImage(img, 0, 0, COLS, rows);
-  const data = o.getImageData(0, 0, COLS, rows).data;
+  o.drawImage(img, 0, 0, cols, rows);
+  const data = o.getImageData(0, 0, cols, rows).data;
 
   // 2. fit the grid on screen
   const maxW = innerWidth * 0.96, maxH = innerHeight * 0.78;
-  cell = Math.max(3, Math.min(maxW / COLS, maxH / (rows * 1.82)));
+  cell = Math.max(3, Math.min(maxW / cols, maxH / (rows * 1.82)));
   const charH = cell * 1.82;
-  const ox = (innerWidth - COLS * cell) / 2;
-  const oy = innerHeight * 0.2 + (innerHeight * 0.75 - rows * charH) / 2;
+  const ox = (innerWidth - cols * cell) / 2;
+  const oy = Math.max(innerHeight * 0.18, (innerHeight - rows * charH) / 2 + 30);
 
   // auto-contrast: find darkest/brightest non-background pixel
   let lo = 1, hi = 0;
@@ -80,8 +88,8 @@ function build() {
   // 3. turn each pixel's brightness into a character
   particles = [];
   for (let y = 0; y < rows; y++) {
-    for (let x = 0; x < COLS; x++) {
-      const i = (y * COLS + x) * 4;
+    for (let x = 0; x < cols; x++) {
+      const i = (y * cols + x) * 4;
       let b = (0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]) / 255;
       if (b < 0.07) continue;                     // skip black background
       b = Math.pow((b - lo) / (hi - lo + 1e-6), GAMMA) * 0.92 + 0.08;
@@ -93,6 +101,7 @@ function build() {
         rgb: USE_PHOTO_COLORS
           ? [data[i], data[i + 1], data[i + 2]].map(c => Math.min(255, Math.round(c * (0.9 + b * 0.6)))).join(",")
           : COLOR.join(","),
+        style: "",
         x: Math.random() * innerWidth,             // start scattered
         y: innerHeight + Math.random() * innerHeight * 0.6,
         vx: 0, vy: 0,
@@ -101,12 +110,17 @@ function build() {
     }
   }
 
-  ctx.font = `bold ${(cell * 1.75).toFixed(1)}px Menlo, "Courier New", monospace`;
+  for (const p of particles) p.style = `rgba(${p.rgb},${USE_PHOTO_COLORS ? 0.8 + p.b * 0.2 : 0.15 + p.b * 0.85})`;
+  font = `bold ${(cell * 1.75).toFixed(1)}px Menlo, "Courier New", monospace`;
+  ctx.font = font;
   ctx.textBaseline = "top";
 }
 
 let frame = 0;
 let glitch = null, nextGlitch = performance.now() + 4000;
+let awake = true, still = 0, dirty = true;
+const cache = document.createElement("canvas");
+function wake() { awake = true; still = 0; }
 
 function loop() {
   frame++;
@@ -116,32 +130,61 @@ function loop() {
   if (GLITCH && frame > 200 && now > nextGlitch) {
     glitch = { y: Math.random() * innerHeight, h: 6 + Math.random() * 40, dx: (Math.random() - .5) * 40, until: now + 90 + Math.random() * 120 };
     nextGlitch = now + 2500 + Math.random() * 5000;
+    dirty = true;
   }
-  if (glitch && now > glitch.until) glitch = null;
-  ctx.fillStyle = "rgba(0,0,0,0.35)";             // fade = soft motion trails
-  ctx.fillRect(0, 0, innerWidth, innerHeight);
+  if (glitch && now > glitch.until) { glitch = null; dirty = true; }
 
-  for (const p of particles) {
-    if (frame > p.delay) {
-      // spring towards home
-      p.vx += (p.tx - p.x) * 0.04;
-      p.vy += (p.ty - p.y) * 0.04;
-      // mouse pushes characters away
-      const dx = p.x - mouse.x, dy = p.y - mouse.y, d = Math.hypot(dx, dy);
-      if (d < MOUSE_R) {
-        const f = (MOUSE_R - d) / MOUSE_R * 6;
-        p.vx += dx / (d || 1) * f;
-        p.vy += dy / (d || 1) * f;
+  if (awake) {
+    ctx.fillStyle = "rgba(0,0,0,0.35)";           // fade = soft motion trails
+    ctx.fillRect(0, 0, innerWidth, innerHeight);
+    let moving = 0;
+    for (const p of particles) {
+      if (frame > p.delay) {
+        // spring towards home
+        p.vx += (p.tx - p.x) * 0.04;
+        p.vy += (p.ty - p.y) * 0.04;
+        // mouse / finger pushes characters away
+        const dx = p.x - mouse.x, dy = p.y - mouse.y;
+        if (dx * dx + dy * dy < MOUSE_R * MOUSE_R) {
+          const d = Math.sqrt(dx * dx + dy * dy) || 1, f = (MOUSE_R - d) / MOUSE_R * 6;
+          p.vx += dx / d * f;
+          p.vy += dy / d * f;
+        }
+        p.vx *= 0.82; p.vy *= 0.82;
+        p.x += p.vx; p.y += p.vy;
       }
-      p.vx *= 0.82; p.vy *= 0.82;
-      p.x += p.vx; p.y += p.vy;
+      moving = Math.max(moving, Math.abs(p.tx - p.x) + Math.abs(p.ty - p.y));
+      const gx = glitch && p.y > glitch.y && p.y < glitch.y + glitch.h ? glitch.dx : 0;
+      ctx.fillStyle = p.style;
+      ctx.fillText(p.ch, p.x + gx, p.y);
     }
-    const flicker = Math.random() < 0.002 ? 0.3 : 1;
-    let ch = p.ch, b = p.b;
-    let gx = 0;
-    if (glitch && p.y > glitch.y && p.y < glitch.y + glitch.h) gx = glitch.dx;
-    ctx.fillStyle = `rgba(${p.rgb},${(USE_PHOTO_COLORS ? 0.8 + b * 0.2 : 0.15 + b * 0.85) * flicker})`;
-    ctx.fillText(ch, p.x + gx, p.y);
+    // everything is home and still: take a picture of it and stop working
+    still = frame > 60 && moving < 0.5 ? still + 1 : 0;
+    if (still > 15) {
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, innerWidth, innerHeight);
+      for (const p of particles) {
+        ctx.fillStyle = p.style;
+        ctx.fillText(p.ch, p.tx, p.ty);
+      }
+      cache.width = canvas.width; cache.height = canvas.height;
+      cache.getContext("2d").drawImage(canvas, 0, 0);
+      awake = false; dirty = false;
+    }
+  } else if (dirty) {
+    // asleep: just redraw the saved picture (with the glitch band shifted)
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(cache, 0, 0);
+    if (glitch) {
+      const y = glitch.y * DPR, hh = glitch.h * DPR;
+      ctx.fillRect(0, y, canvas.width, hh);
+      ctx.drawImage(cache, 0, y, canvas.width, hh, glitch.dx * DPR, y, canvas.width, hh);
+    }
+    ctx.restore();
+    dirty = false;
   }
   requestAnimationFrame(loop);
 }
@@ -154,11 +197,13 @@ function type(el, text, startMs) {
   }, startMs);
 }
 
-addEventListener("mousemove", e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+addEventListener("mousemove", e => { mouse.x = e.clientX; mouse.y = e.clientY; wake(); });
 addEventListener("mouseleave", () => { mouse.x = mouse.y = -9999; });
-addEventListener("touchmove", e => { mouse.x = e.touches[0].clientX; mouse.y = e.touches[0].clientY; });
+addEventListener("touchstart", e => { mouse.x = e.touches[0].clientX; mouse.y = e.touches[0].clientY; wake(); }, { passive: true });
+addEventListener("touchmove", e => { mouse.x = e.touches[0].clientX; mouse.y = e.touches[0].clientY; wake(); }, { passive: true });
+addEventListener("touchend", () => { mouse.x = mouse.y = -9999; });
 addEventListener("resize", resize);
-canvas.addEventListener("click", () => { for (const p of particles) { p.vx += (Math.random() - .5) * 60; p.vy += (Math.random() - .5) * 60; } });
+canvas.addEventListener("click", () => { wake(); for (const p of particles) { p.vx += (Math.random() - .5) * 60; p.vy += (Math.random() - .5) * 60; } });
 
 document.getElementById("file").addEventListener("change", e => {
   const f = e.target.files[0]; if (!f) return;
@@ -167,7 +212,7 @@ document.getElementById("file").addEventListener("change", e => {
   r.readAsDataURL(f);
 });
 
-img.onload = () => { build(); frame = 0; };
+img.onload = () => { lastW = innerWidth; build(); frame = 0; wake(); };
 img.src = PHOTO;
 resize();
 loop();
